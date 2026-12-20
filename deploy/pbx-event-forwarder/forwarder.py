@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import hashlib
+from datetime import datetime, timezone
+from http.client import IncompleteRead
 import os
 from pathlib import Path
-import shutil
+import uuid
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -27,6 +31,34 @@ def load_token(path: Path = TOKEN_FILE) -> str:
     if not token or "\n" in token or "\r" in token:
         raise RuntimeError("internal API token is empty or invalid")
     return token
+
+
+def call_time(value: str) -> datetime:
+    # The PBX writes UTC. SQLite may return that wall time without the offset.
+    if "T" not in value:
+        raise ValueError("expected call timestamp")
+    instant = datetime.fromisoformat(value)
+    return instant if instant.tzinfo else instant.replace(tzinfo=timezone.utc)
+
+
+def matches_call(payload: dict, stored: object) -> bool:
+    # The backend returns the first CDR for this tenant and PBX ID on replay.
+    # Only compare fields shared by PbxCallEventCreate and CallRecordRead.
+    if not isinstance(stored, dict):
+        return False
+    for field in ("tenant_id", "pbx_unique_id", "direction", "remote_number_masked", "disposition"):
+        value = payload.get(field)
+        if not isinstance(value, str) or not value or stored.get(field) != value:
+            return False
+    for field in ("started_at", "answered_at", "ended_at"):
+        if field not in stored:
+            return False
+        sent, saved = payload.get(field), stored[field]
+        if field == "answered_at" and sent is None and saved is None:
+            continue
+        if not isinstance(sent, str) or not isinstance(saved, str) or call_time(sent) != call_time(saved):
+            return False
+    return True
 
 
 def deliver(event: dict, token: str, base_url: str = BACKEND_BASE_URL, *, original: bytes | None = None) -> str:
@@ -73,7 +105,14 @@ def deliver(event: dict, token: str, base_url: str = BACKEND_BASE_URL, *, origin
     try:
         with urlopen(request, timeout=5) as response:
             if 200 <= response.status < 300:
-                if kind == 'fax-attempts':
+                if kind == "calls":
+                    try:
+                        stored = json.load(response)
+                    except IncompleteRead:
+                        return "dead-letter"
+                    if not matches_call(payload, stored):
+                        return "dead-letter"
+                elif kind == 'fax-attempts':
                     result = json.load(response)
                     local = event.get('fax_local')
                     expected_status = {'sent': {'sent'}, 'permanent_failure': {'failed'}, 'retryable_failure': {'queued', 'failed'}}.get(payload.get('outcome'), set())
@@ -128,8 +167,8 @@ def identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def read_regular(path: Path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+def read_regular(path: Path, *, dir_fd: int | None = None):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(descriptor, 'rb') as source:
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
@@ -140,19 +179,74 @@ def read_regular(path: Path):
         return raw, identity(info)
 
 
+def local_call_conflict(event: dict, sent: Path) -> bool:
+    """Only a retained same-call notification can show an input-only conflict."""
+    payload = event.get("payload")
+    if event.get("kind") != "calls" or not isinstance(payload, dict):
+        return False
+    uid = payload.get("pbx_unique_id")
+    if not isinstance(uid, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", uid):
+        return False
+    try:
+        directory = os.open(sent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            raw, _ = read_regular(Path(f"{uid}.json"), dir_fd=directory)
+        finally:
+            os.close(directory)
+    except FileNotFoundError:
+        # A first send and missing local evidence are indistinguishable.
+        return False
+    except OSError as exc:
+        raise ValueError("previous notification unavailable") from exc
+    previous = json.loads(raw)
+    if not isinstance(previous, dict) or not isinstance(previous.get("payload"), dict):
+        raise ValueError("invalid previous notification")
+    stored = previous["payload"]
+    # Different tenants, kinds and visible CDR changes use normal ACK checking.
+    if previous.get("kind") != "calls" or not matches_call(payload, stored):
+        return False
+    return any(payload.get(k) != stored.get(k) for k in ("national_number", "answered_extension"))
+
+
 def move(path: Path, target_dir: Path) -> None:
     target_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+    # The batch lock makes this the sole writer to sent and dead-letter.
     destination = target_dir / path.name
-    if destination.exists():
-        destination = target_dir / f"{path.stem}-{int(time.time())}{path.suffix}"
-    shutil.move(str(path), str(destination))
+    while os.path.lexists(destination):
+        destination = target_dir / f"{uuid.uuid4().hex}.json"
+    path.rename(destination)
+
+
+@contextmanager
+def pending_lock(pending: Path):
+    # Coordinate publication and replay only until the snapshot, never over HTTP.
+    fd = os.open(pending, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def process_once(spool_dir: Path, token: str, base_url: str = BACKEND_BASE_URL) -> tuple[int, int, int]:
     pending = spool_dir / "pending"
     pending.mkdir(parents=True, exist_ok=True, mode=0o750)
+    fd = os.open(spool_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0, 0, 0
+        with pending_lock(pending):
+            paths = sorted(pending.glob("*.json"))
+        return _process_pending(paths, spool_dir, token, base_url)
+    finally:
+        os.close(fd)
+
+
+def _process_pending(paths: list[Path], spool_dir: Path, token: str, base_url: str = BACKEND_BASE_URL) -> tuple[int, int, int]:
     sent = dead = retried = 0
-    for path in sorted(pending.glob("*.json")):
+    for path in paths:
         descriptor = directory = None
         event_identity = None
         try:
@@ -192,7 +286,10 @@ def process_once(spool_dir: Path, token: str, base_url: str = BACKEND_BASE_URL) 
                     # missing/changed TIFF inhibits cleanup, not its delivery.
                     content = None
                     print('FAX source preserved: inspection unavailable', file=sys.stderr)
-            outcome = deliver(event, token, base_url, original=content)
+            if local_call_conflict(event, spool_dir / "sent"):
+                outcome = "dead-letter"
+            else:
+                outcome = deliver(event, token, base_url, original=content)
             # A producer may atomically replace this event during HTTP. Its
             # replacement has no ACK; leave it and its source untouched.
             if identity(path.lstat()) != event_identity:
@@ -243,11 +340,12 @@ def replay_dead_letter(spool_dir: Path, name: str, expected_sha256: str) -> None
     local_binding(event)
     pending = spool_dir / 'pending'
     pending.mkdir(parents=True, exist_ok=True, mode=0o750)
-    if identity(source.lstat()) != source_identity:
-        raise ValueError('replay source changed')
-    # link is atomic no-clobber; a collision leaves both existing events intact.
-    os.link(source, pending / name, follow_symlinks=False)
-    source.unlink()
+    with pending_lock(pending):
+        if identity(source.lstat()) != source_identity:
+            raise ValueError('replay source changed')
+        # link is atomic no-clobber; a collision leaves both existing events intact.
+        os.link(source, pending / name, follow_symlinks=False)
+        source.unlink()
 
 
 def main() -> int:

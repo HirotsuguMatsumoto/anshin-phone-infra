@@ -192,6 +192,179 @@ class PbxEventPipelineTest(unittest.TestCase):
             self.assertEqual(EventHandler.received[0]["token"], "test-internal-token")
             self.assertEqual(EventHandler.received[0]["body"]["answered_extension"], "2001")
 
+    def test_call_ack_requires_matching_saved_result(self):
+        # A repeated call ID can return the first stored row with HTTP 200.
+        changes = {
+            "tenant": {"tenant_id": "other"},
+            "identity": {"pbx_unique_id": "other"},
+            "direction": {"direction": "outbound"},
+            "peer": {"remote_number_masked": "****"},
+            "outcome": {"disposition": "NOANSWER"},
+            "start": {"started_at": "2026-08-21T00:00:01Z"},
+            "answer": {"answered_at": None},
+            "end": {"ended_at": "2026-08-21T00:02:00Z"},
+            "bad-time": {"started_at": "invalid"},
+            "date-only": {"started_at": "2026-08-21"},
+        }
+
+        def saved(_path, body, _response):
+            uid = body["pbx_unique_id"]
+            row = {k: v for k, v in body.items() if k not in ("national_number", "answered_extension")}
+            if uid == "missing":
+                row.pop("answered_at")
+            elif uid == "malformed":
+                return 200, []
+            elif uid == "same":
+                row.update(started_at="2026-08-21T09:00:00+09:00", ended_at="2026-08-21T00:01:00+00:00")
+            return 200, {**row, **changes.get(uid, {})}
+
+        EventHandler.response_hook = saved
+        rejected = {*changes, "missing", "malformed"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for uid in sorted(rejected | {"same", "unanswered"}):
+                answered = uid not in ("unanswered", "missing")
+                event = self.synthetic_call(uid, answered)
+                spool.write_event(event, root)
+            self.assertEqual(self.run_forwarder(root, root), (2, len(rejected), 0))
+            self.assertEqual({p.stem for p in (root / "dead-letter").glob("*.json")}, rejected)
+            self.assertEqual({p.stem for p in (root / "sent").glob("*.json")}, {"same", "unanswered"})
+            self.assertEqual(self.run_forwarder(root, root), (0, 0, 0))
+
+    def synthetic_call(self, uid, answered=False):
+        return spool.build_event([
+            "call", "synthetic", "0" * 10, uid, "inbound", "0" * 10,
+            "ANSWER" if answered else "NOANSWER", "2026-08-21T00:00:00Z",
+            "2026-08-21T00:00:10Z" if answered else "-", "2026-08-21T00:01:00Z",
+        ])
+
+    def test_one_consumer_per_spool_during_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spool.write_event(self.synthetic_call("one"), root)
+            other = []
+
+            def overlap(*args, **kwargs):
+                other.append(forwarder.process_once(root, ""))
+                return "sent"
+
+            with patch.object(forwarder, "deliver", side_effect=overlap) as deliver:
+                self.assertEqual(forwarder.process_once(root, ""), (1, 0, 0))
+                self.assertEqual(other, [(0, 0, 0)])
+                deliver.assert_called_once()
+            self.assertEqual(forwarder.process_once(root, ""), (0, 0, 0))
+
+    def test_new_notification_cannot_inherit_ack_during_move(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = self.synthetic_call("same")
+            second = self.synthetic_call("same", True)
+            path = spool.write_event(first, root)
+            move = forwarder.move
+
+            def publish_before_move(source, target):
+                spool.write_event(second, root)
+                move(source, target)
+
+            with patch.object(forwarder, "move", side_effect=publish_before_move):
+                self.assertEqual(self.run_forwarder(root, root), (1, 0, 0))
+            self.assertEqual(json.loads((root / "sent" / path.name).read_bytes()), first)
+            pending, = (root / "pending").glob("*.json")
+            self.assertEqual(json.loads(pending.read_bytes()), second)
+            EventHandler.response_hook = lambda *_: (200, first["payload"])
+            self.assertEqual(self.run_forwarder(root, root), (0, 1, 0))
+            self.assertEqual(json.loads((root / "dead-letter" / pending.name).read_bytes()), second)
+
+    def test_pending_duplicate_and_collision_keep_replayable_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            uid = "a" * 128
+            first = self.synthetic_call(uid)
+            initial = spool.write_event(first, root)
+            inode = initial.stat().st_ino
+            self.assertEqual(spool.write_event(first, root), initial)
+            self.assertEqual(initial.stat().st_ino, inode)
+            second = spool.write_event(self.synthetic_call(uid, True), root)
+            self.assertNotEqual(initial, second)
+            self.assertEqual(len(list(initial.parent.glob("*.json"))), 2)
+            self.assertEqual(json.loads(second.read_bytes())["payload"]["pbx_unique_id"], uid)
+            forwarder.move(second, root / "dead-letter")
+            digest = hashlib.sha256((root / "dead-letter" / second.name).read_bytes()).hexdigest()
+            forwarder.replay_dead_letter(root, second.name, digest)
+            self.assertTrue(second.is_file())
+            self.assertEqual(json.loads(initial.read_bytes()), first)
+
+    def test_repeated_isolation_preserves_every_notification(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(forwarder.time, "time", return_value=1):
+            root = Path(tmp)
+            for i in range(3):
+                event = self.synthetic_call("repeat")
+                event["payload"]["ended_at"] = f"2026-08-21T00:01:0{i}Z"
+                forwarder.move(spool.write_event(event, root), root / "dead-letter")
+            isolated = list((root / "dead-letter").glob("*.json"))
+            self.assertEqual(len({p.read_bytes() for p in isolated}), 3)
+            for p in isolated:
+                forwarder.replay_dead_letter(root, p.name, hashlib.sha256(p.read_bytes()).hexdigest())
+            self.assertEqual(len(list((root / "pending").glob("*.json"))), 3)
+
+    def test_call_input_only_conflicts_stop_before_http_even_on_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = self.synthetic_call("local", True)
+            original["payload"]["answered_extension"] = "2001"
+            first = spool.write_event(original, root)
+            changed = self.synthetic_call("local", True)
+            changed["payload"]["answered_extension"] = "2002"
+            alternate = spool.write_event(changed, root)
+            self.assertNotEqual(first.name, alternate.name)
+            self.assertEqual(self.run_forwarder(root, root), (1, 1, 0))
+            self.assertEqual(len(EventHandler.received), 1)
+            previous = root / "sent" / first.name
+            dead = root / "dead-letter" / alternate.name
+            forwarder.replay_dead_letter(root, dead.name, hashlib.sha256(dead.read_bytes()).hexdigest())
+            changed = self.synthetic_call("local", True)
+            changed["payload"].update(answered_extension="2001", national_number="0" * 11)
+            spool.write_event(changed, root)
+            with patch.object(forwarder, "deliver") as deliver:
+                self.assertEqual(forwarder.process_once(root, ""), (0, 2, 0))
+                self.assertEqual(forwarder.process_once(root, ""), (0, 0, 0))
+                deliver.assert_not_called()
+            self.assertEqual(json.loads(previous.read_bytes()), original)
+            spool.write_event(original, root)
+            self.assertEqual(self.run_forwarder(root, root), (1, 0, 0))
+
+    def test_local_evidence_never_crosses_tenant_kind_or_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prior = self.synthetic_call("local", True)
+            prior["payload"]["answered_extension"] = "2001"
+            forwarder.move(spool.write_event(prior, root), root / "sent")
+            incoming = self.synthetic_call("local", True)
+            self.assertTrue(forwarder.local_call_conflict(incoming, root / "sent"))
+            for key, value in (("tenant_id", "other"), ("pbx_unique_id", "other")):
+                changed = {"kind": "calls", "payload": {**incoming["payload"], key: value}}
+                self.assertFalse(forwarder.local_call_conflict(changed, root / "sent"))
+            incoming["kind"] = "faxes"
+            self.assertFalse(forwarder.local_call_conflict(incoming, root / "sent"))
+            prior["kind"] = "faxes"
+            (root / "sent" / "local.json").write_text(json.dumps(prior))
+            incoming["kind"] = "calls"
+            self.assertFalse(forwarder.local_call_conflict(incoming, root / "sent"))
+
+    def test_unreadable_local_evidence_cannot_authorize_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sent = root / "sent"
+            sent.mkdir()
+            (sent / "broken.json").write_bytes(b"{")
+            (sent / "link.json").symlink_to(root / "missing")
+            os.mkfifo(sent / "pipe.json")
+            for uid in ("broken", "link", "pipe"):
+                spool.write_event(self.synthetic_call(uid), root)
+            with patch.object(forwarder, "deliver") as deliver:
+                self.assertEqual(forwarder.process_once(root, ""), (0, 3, 0))
+                deliver.assert_not_called()
+
     def test_fax_reference_contains_only_spool_basename(self) -> None:
         event = spool.build_event(
             [

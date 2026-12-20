@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -118,6 +119,16 @@ def build_event(arguments: list[str]) -> dict[str, object]:
     raise ValueError("unsupported PBX event arguments")
 
 
+def same_pending(path: Path, raw: bytes) -> bool:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            return stat.S_ISREG(os.fstat(fd).st_mode) and source.read(len(raw) + 1) == raw
+    except OSError:
+        # A consumer may just have moved the previous notification.
+        return False
+
+
 def write_event(event: dict[str, object], spool_dir: Path = SPOOL_DIR) -> Path:
     pending = spool_dir / "pending"
     pending.mkdir(parents=True, exist_ok=True, mode=0o750)
@@ -127,10 +138,25 @@ def write_event(event: dict[str, object], spool_dir: Path = SPOOL_DIR) -> Path:
     unique_id = safe_identifier(str(payload["pbx_unique_id"]))
     final_path = pending / f"{unique_id}.json"
     temporary = pending / f".{unique_id}.{uuid.uuid4().hex}.tmp"
-    temporary.write_text(json.dumps(event, ensure_ascii=True, separators=(",", ":")), encoding="utf-8")
+    raw = json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    temporary.write_bytes(raw)
     temporary.chmod(0o640)
-    temporary.replace(final_path)
-    return final_path
+    # A pending file may already be awaiting its ACK. Never replace that inode.
+    fd = os.open(pending, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            os.link(temporary, final_path)
+        except FileExistsError:
+            if not same_pending(final_path, raw):
+                # Keep the full PBX ID in the payload and a replayable basename.
+                final_path = pending / f"{unique_id[:95]}:{uuid.uuid4().hex}.json"
+                os.link(temporary, final_path)
+        temporary.unlink()
+        return final_path
+    finally:
+        os.close(fd)
+
 
 
 def main() -> int:
