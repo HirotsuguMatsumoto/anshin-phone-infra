@@ -106,7 +106,10 @@ def fixture_ownership_override(compiled, project, expires_at=None):
                    and int(size[1]) * {"":1,"k":1024,"m":1024**2,"g":1024**3}[size[2]] * int(files) <= 50 * 1024**2)
         services[name]={"labels":labels,"logging":logging if logging.get("driver")=="none" or bounded
                         else {"driver":"local","options":{"max-size":"10m","max-file":"5"}}}
-        if service.get("build"):services[name]["build"]={"labels":labels}
+        if service.get("build"):
+            services[name]["build"] = {
+                "labels": {**labels, "care.anshin.local.project": "anshin"}
+            }
     result={"services":services}
     for kind in ("volumes","networks"):
         result[kind]={name:{"labels":labels} for name, resource in compiled.get(kind,{}).items()

@@ -799,7 +799,10 @@ raise SystemExit('stop was lost')
             self.assertEqual(override["services"][name]["logging"],
                              {"driver":"local","options":{"max-size":"10m","max-file":"5"}})
         labels=test_phase1_sip_e2e.fixture_labels("owned-fixture",override["services"]["backend"]["labels"]["care.anshin.local.expires_at"])
-        self.assertEqual(override["services"]["backend"]["build"]["labels"],labels)
+        self.assertEqual(
+            override["services"]["backend"]["build"]["labels"],
+            {**labels, "care.anshin.local.project": "anshin"},
+        )
         self.assertEqual(override["services"]["postgres"]["labels"],labels)
         for kind in ("volumes","networks"):
             self.assertEqual(override[kind],{"owned":{"labels":labels}})

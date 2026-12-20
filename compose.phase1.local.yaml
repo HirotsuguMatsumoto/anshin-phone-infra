@@ -1,6 +1,17 @@
 # Local management fixture only; real carriers and published SIP are excluded.
+x-local-image-build: &local-image-build
+  build:
+    labels:
+      care.anshin.local.project: anshin
+
 services:
+  backend-migrate: *local-image-build
+  pbx-event-forwarder: *local-image-build
+  rtpengine: *local-image-build
+  kamailio: *local-image-build
+  asterisk: *local-image-build
   backend:
+    <<: *local-image-build
     ports: !override
       - "127.0.0.1:8010:8000"
     environment:
