@@ -82,7 +82,10 @@ executable_lines = {
     for line in build_check_text.splitlines()
     if line.strip() and not line.lstrip().startswith("#")
 }
-if required_command not in executable_lines:
+if executable_lines.isdisjoint({
+    required_command,
+    f"{required_command} --with-portable-self-test",
+}):
     print(
         "[document-governance-distribution-test] ERROR: build check does not invoke the document guard",
         file=sys.stderr,

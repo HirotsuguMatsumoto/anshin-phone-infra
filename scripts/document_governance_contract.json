@@ -1,8 +1,8 @@
 {
-  "ai_policy_block_sha256": "86d22910d22dff2218e5849efa416241d30a62920b0bab32aefa2e5da888a6df",
+  "ai_policy_block_sha256": "aac52e32b2df39cf240529ab8e6ede6e07325db7acab945d7bfa748d310a2195",
   "checker_sha256": "15abe20bd25a7e74292473a92b34e45c30ded00461ae5e1d098fae6f4859f645",
   "contract_version": "2026-09-03.1",
-  "guard_test_sha256": "7ad7cd45c1ad6df08ec8d7c43c3cf22a0e5fe6b42e9e294d327ccde98ad001c3",
+  "guard_test_sha256": "65eeb840ae4e8fe1b2bafdc5432f82389b131fa57716f69fd4e9b32564220022",
   "required_ai_policy_doc_id": "anshin.governance.ai-driven-development",
   "required_ai_policy_marker": "anshin-ai-driven-development-policy:v1",
   "required_build_check_command": "bash scripts/run_document_governance_guard.sh",
