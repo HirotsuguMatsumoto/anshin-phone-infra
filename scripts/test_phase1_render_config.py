@@ -716,6 +716,31 @@ class PhoneBackupAdapterTest(unittest.TestCase):
                 for name, body in f.old_assets.items(): self.assertEqual(body, (f.owner.INSTALL/name).read_bytes())
                 self.assertEqual([], list((f.root/'work').iterdir()))
 
+    def test_ca_transition_requires_full_renewal_and_live_acceptance(self):
+        import base64
+        with self.certificate_runtime_fixture(90) as f:
+            candidate = {'public':f.material['public'], 'keys':dict(f.material['keys'])}
+            candidate['public']['trust_anchor_arn'] = f.owner.RENEWED_ANCHOR
+            candidate['keys'].update({name:base64.b64encode(body).decode()
+                for name,body in self.certificate_pairs(90, serial_start=101).items()})
+            def apply(callback):
+                return f.owner.update_backup(candidate, assets=f.old_assets, expected=f.expected,
+                    source_sha='b'*40, infra_sha='c'*40, runtime=f.runtime, acceptance=callback)
+            def accept(canary):
+                return canary['authenticated_roles']
+            with self.assertRaisesRegex(f.owner.RuntimeFailure, 'anchor_transition_invalid'):
+                apply(None)
+            versions = candidate['public']['credential_versions']
+            key = 'anshin.production.phone.fax-backup-restore-private-key'
+            versions[key] = 1
+            with self.assertRaisesRegex(f.owner.RuntimeFailure, 'anchor_transition_invalid'):
+                apply(accept)
+            self.assertEqual([], f.authenticated)
+            versions[key] = 2
+            self.assertEqual(4, apply(accept)['acceptance'])
+            self.assertEqual(f.owner.aws_profiles(candidate['public']), f.owner.AWS_CONFIG.read_bytes())
+            self.assertEqual(f.original_schedule, f.runtime.schedule)
+
     def test_short_candidate_certificates_fail_before_install_through_real_openssl(self):
         import base64
         for days in (1, 13):

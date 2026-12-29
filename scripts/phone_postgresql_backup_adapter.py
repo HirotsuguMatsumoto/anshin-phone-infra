@@ -52,12 +52,16 @@ CREDENTIAL_IDS = {f'anshin.production.phone.{data}-backup-{purpose}-{kind}'
     'anshin.production.phone.fax-storage-key'}
 
 
+LEGACY_ANCHOR = 'arn:aws:rolesanywhere:ap-northeast-1:691862619128:trust-anchor/916219bc-2500-4f73-a7b2-82e0c94ec215'
+RENEWED_ANCHOR = 'arn:aws:rolesanywhere:ap-northeast-1:691862619128:trust-anchor/aabd35bf-0148-4265-904d-234ca021c5af'
+
+
 def backup_public(public):
     expected = {'trust_anchor_arn', 'manifest_key_id', 'credential_versions'}
     expected |= {purpose + '_' + role + '_' + kind + '_arn' for purpose in ('db', 'fax') for role in ('writer', 'restore') for kind in ('role', 'profile')}
     if not isinstance(public, dict) or set(public) != expected:
         raise RuntimeFailure('phone_backup_public_input_invalid')
-    if public['trust_anchor_arn'] != 'arn:aws:rolesanywhere:ap-northeast-1:691862619128:trust-anchor/916219bc-2500-4f73-a7b2-82e0c94ec215':
+    if public['trust_anchor_arn'] not in (LEGACY_ANCHOR, RENEWED_ANCHOR):
         raise RuntimeFailure('phone_backup_trust_anchor_mismatch')
     for purpose, product in (('db', 'phone-postgresql'), ('fax', 'phone-fax')):
         for role in ('writer', 'restore'):
@@ -402,8 +406,16 @@ def update_backup(material, *, assets, expected, source_sha, infra_sha, runtime,
     decoded = {}
     if not source_only:
         leaf_ids = {key for key in CREDENTIAL_IDS if '-backup-' in key}
+        baseline = dict(previous['public'])
+        if public['trust_anchor_arn'] != baseline['trust_anchor_arn']:
+            if (not callable(acceptance) or baseline['trust_anchor_arn'] != LEGACY_ANCHOR
+                    or public['trust_anchor_arn'] != RENEWED_ANCHOR
+                    or any(public['credential_versions'][key] <= baseline['credential_versions'][key]
+                           for key in leaf_ids)):
+                raise RuntimeFailure('phone_backup_anchor_transition_invalid')
+            baseline['trust_anchor_arn'] = RENEWED_ANCHOR
         if ({key: value for key, value in public.items() if key != 'credential_versions'}
-                != {key: value for key, value in previous['public'].items() if key != 'credential_versions'}
+                != {key: value for key, value in baseline.items() if key != 'credential_versions'}
                 or any(public['credential_versions'][key] != previous['public']['credential_versions'][key]
                        for key in CREDENTIAL_IDS - leaf_ids)
                 or any(public['credential_versions'][key] < previous['public']['credential_versions'][key] for key in leaf_ids)):
@@ -674,6 +686,13 @@ def rotate_keys(material, *, assets, expected, runtime=None, capture=None, recov
             hashlib.sha256(owned_bytes(KEYS / name)).hexdigest() for name in sorted(PRODUCER_KEYS)})
         observed = installation_state(retained_assets, runtime=runtime)
         observed['profile_sha256'] = fingerprint(inputs)
+        if (observed != expected and public['trust_anchor_arn'] == RENEWED_ANCHOR
+                and owned_bytes(AWS_CONFIG) == aws_profiles(public)
+                and all(source_versions[key] < public['credential_versions'][key] for key in leaf_ids)):
+            before['public']['trust_anchor_arn'] = LEGACY_ANCHOR
+            inputs['profile'] = hashlib.sha256((json.dumps(before, sort_keys=True) + '\n').encode()).hexdigest()
+            inputs['aws'] = hashlib.sha256(aws_profiles(before['public'])).hexdigest()
+            observed['profile_sha256'] = fingerprint(inputs)
         if observed != expected:
             raise RuntimeFailure('phone_backup_update_preimage_changed')
         # A lost terminal response reuses the exact current candidate and
