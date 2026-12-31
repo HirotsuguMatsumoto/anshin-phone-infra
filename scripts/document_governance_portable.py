@@ -337,6 +337,12 @@ DISTRIBUTION_BUILD_ADAPTER_TEMPLATE = """
 # anshin-quality-plan-dependency: scripts/test_document_governance_guard.sh
 {native_dependencies}
 {internal_guard}
+if [[ $# -eq 3 && "$1" == --auto && "$2" == --plan &&
+      -n "${ANSHIN_GOVERNANCE_ROOT:-}" && -z "${ANSHIN_BUILD_CHECK_RESULT_PATH:-}" &&
+      -z "${ANSHIN_BUILD_CHECK_PRIOR_RESULT_PATH+x}" && -z "${ANSHIN_BUILD_CHECK_CALLER:-}" &&
+      -f "$ANSHIN_GOVERNANCE_ROOT/sh/change_check.py" && -f "$ANSHIN_GOVERNANCE_ROOT/sh/release_bundle.py" ]]; then
+  exec python3 -B "$ROOT_DIR/scripts/document_governance_portable.py" --repository-root "$ROOT_DIR" --automatic-check "$@"
+fi
 if [[ "${1:-}" == "--print-plan" ]]; then
   shift
   [[ "${1:-}" == "--" ]] && shift
@@ -466,7 +472,9 @@ if [[ "${1:-}" == "--document-distribution" ]]; then
   git diff --no-ext-diff --no-textconv --check "$DISTRIBUTION_BASE...HEAD" --
   git diff --no-ext-diff --no-textconv --cached --check --
   git diff --no-ext-diff --no-textconv --check --
-  bash -n scripts/build_check.sh scripts/run_document_governance_guard.sh scripts/test_document_governance_guard.sh
+  for script in scripts/build_check.sh scripts/run_document_governance_guard.sh scripts/test_document_governance_guard.sh; do
+    bash -n "$script" || exit $?
+  done
   bash scripts/run_document_governance_guard.sh --with-portable-self-test
   [[ "$(bash scripts/run_document_governance_guard.sh --build-check-profile)" == "$DISTRIBUTION_SELECTION" ]] || {
     echo "[build_check] ERROR: distribution inputs changed during verification" >&2
@@ -1631,6 +1639,11 @@ def repository_adapter_spec(
                             "apps/anshin-frontend/scripts/build-check.config.json",
                             "apps/anshin-frontend/scripts/build-check-plan.js",
                             *(
+                                ["apps/anshin-frontend/scripts/pre-commit-plan.js"]
+                                if "--workspace-analysis" in text
+                                else []
+                            ),
+                            *(
                                 [
                                     "apps/anshin-frontend/scripts/run-team-care-proxy-business.js",
                                     "config/release-impact.json",
@@ -1824,14 +1837,17 @@ fi
         )
     success = rb"""# anshin-frontend-stored-plan-success:v1
   if [[ "${DISTRIBUTION_FRONTEND_STORED_PLAN:-0}" == "1" ]]; then
+    DISTRIBUTION_SUCCESS_ARGS=(--repository-root "$ROOT_DIR")
+    for completed_id in "${DISTRIBUTION_COMPLETED_CHECK_IDS[@]:-}"; do
+      [[ -n "$completed_id" ]] && DISTRIBUTION_SUCCESS_ARGS+=(--completed-check "$completed_id")
+    done
+    DISTRIBUTION_SUCCESS_ARGS+=(--expected-check-inputs-sha256 "$(node -e 'console.log(JSON.parse(process.argv[1]).inputs_sha256 || "")' "$DISTRIBUTION_EXECUTION_SELECTION")")
     if [[ -n "${DISTRIBUTION_RESULT_PATH:-}" ]]; then
-      DISTRIBUTION_SUCCESS_ARGS=(--repository-root "$ROOT_DIR")
-      for completed_id in "${DISTRIBUTION_COMPLETED_CHECK_IDS[@]:-}"; do
-        [[ -n "$completed_id" ]] && DISTRIBUTION_SUCCESS_ARGS+=(--completed-check "$completed_id")
-      done
-      DISTRIBUTION_SUCCESS_ARGS+=(--expected-check-inputs-sha256 "$(node -e 'console.log(JSON.parse(process.argv[1]).inputs_sha256 || "")' "$DISTRIBUTION_EXECUTION_SELECTION")")
+      DISTRIBUTION_RESULT_ATTEMPTED=1
       python3 scripts/document_governance_portable.py "${DISTRIBUTION_SUCCESS_ARGS[@]}" --write-build-check-result "$DISTRIBUTION_PLAN_PATH" "$DISTRIBUTION_RESULT_PATH" passed
       DISTRIBUTION_RESULT_WRITTEN=1
+    else
+      python3 scripts/document_governance_portable.py "${DISTRIBUTION_SUCCESS_ARGS[@]}" --build-check-execution-selection "$DISTRIBUTION_PLAN_PATH" >/dev/null
     fi
     rm -f "${AUTO_PLAN_FILE:-}"
     python3 scripts/document_governance_portable.py --repository-root "$ROOT_DIR" --timing-end "${DISTRIBUTION_TIMING_TOKEN:-}" 0 || true
@@ -3766,7 +3782,8 @@ def check_input_definitions(
             sources = set(records)
         elif (
             not sources
-            or name in {"frontend:app-full", "frontend:app-fast"}
+            or name
+            in {"frontend:app-full", "frontend:app-fast", "root-workspace-analysis"}
             or name.startswith("frontend:business:")
             or name == "frontend:test:team-care-proxy-business"
         ):
@@ -4138,6 +4155,178 @@ def _core_openapi_input_fingerprint(
     return None
 
 
+def _frontend_wsl_relay(value: str) -> bool:
+    """Recognize only the current WSL launcher's transient routing socket."""
+    match = re.fullmatch(r"/run/WSL/([1-9][0-9]*)_interop", value)
+    if (
+        not match
+        or sys.platform != "linux"
+        or "microsoft" not in os.uname().release.lower()
+    ):
+        return False
+    try:
+        info = Path(value).lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0:
+            return False
+        pid = os.getppid()
+        for _ in range(64):
+            if pid <= 1:
+                break
+            process = Path("/proc") / str(pid)
+            if str(pid) == match[1]:
+                return process.stat().st_uid == 0 and (
+                    process / "comm"
+                ).read_text().startswith("Relay(")
+            pid = int((process / "stat").read_bytes().rsplit(b") ", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return False
+    return False
+
+
+def _workspace_analysis_inputs(root: Path) -> str | None:
+    """Bind the installed local tool tree. Unknown ambient files prevent reuse."""
+    try:
+        root = root.resolve(strict=True)
+        modules = root / "node_modules"
+        if not (modules / ".modules.yaml").is_file() or modules.is_symlink():
+            return None
+        # Tracked sources are already bound to the entire Git tree. Only
+        # generated TypeScript and Vitest caches may vary independently.
+        ignored = distribution_git(
+            root,
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        )
+        # Output-only paths of the existing compiler, generator, Vite,
+        # Storybook and browser steps. Their creation during the run is
+        # not input drift. Never accept a redirected or unknown path.
+        generated_files = {
+            "apps/anshin-frontend/tsconfig.tsbuildinfo",
+            "apps/anshin-frontend/.tsbuildinfo_precommit",
+            "apps/anshin-frontend/.model-gen-cache.json",
+        }
+        generated_dirs = {
+            "apps/anshin-study/dist",
+            "apps/anshin-frontend/storybook-static",
+            "apps/anshin-study/test-results",
+            "apps/anshin-services/test-results",
+        }
+        trees = []
+        for name in filter(None, ignored.split(b"\0")):
+            relative = Path(os.fsdecode(name))
+            path = root / relative
+            if relative.as_posix() in generated_files:
+                if path.resolve(strict=True) != path or not path.is_file():
+                    return None
+                continue
+            if relative.as_posix() in generated_dirs:
+                if path.resolve(strict=True) != path or not path.is_dir():
+                    return None
+                continue
+            if (
+                relative.name != "node_modules"
+                or (root / relative).resolve() != root / relative
+            ):
+                return None
+            trees.append(root / relative)
+        if modules not in trees:
+            return None
+        digest = hashlib.sha256()
+        # The action-button guard reads the branch delta, not only HEAD files.
+        # Bind that input even when the Git trees on two branches are equal.
+        for args in (
+            ("diff", "--name-only", "--diff-filter=ACMR", "origin/main...HEAD"),
+            ("diff", "--name-only", "--diff-filter=ACMR"),
+            ("diff", "--cached", "--name-only", "--diff-filter=ACMR"),
+            ("ls-files", "--others", "--exclude-standard"),
+        ):
+            digest.update(hashlib.sha256(distribution_git(root, *args, "-z")).digest())
+        bases = {str(tree) for tree in trees}
+        pending = sorted(bases)
+        prefix = len(str(root)) + 1
+        while pending:
+            directory = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in sorted(entries, key=lambda item: item.name):
+                    # Only the published, non-executable tutorial in the
+                    # package store is outside the application environment.
+                    if entry.name == ".env" or entry.name.startswith(".env."):
+                        if (
+                            entry.name == ".env"
+                            and entry.is_file(follow_symlinks=False)
+                            and Path(directory).is_relative_to(modules / ".pnpm")
+                            and Path(directory).parts[-4:]
+                            == (
+                                "style-dictionary",
+                                "examples",
+                                "advanced",
+                                "create-react-app",
+                            )
+                        ):
+                            continue
+                        return None
+                    if (
+                        directory in bases
+                        and entry.name in {".vite", ".vite-temp"}
+                        and entry.is_dir(follow_symlinks=False)
+                    ):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                    digest.update(os.fsencode(entry.path[prefix:]) + b"\0")
+                    digest.update(str(info.st_mode).encode() + b"\0")
+                    if entry.is_symlink():
+                        target = Path(entry.path).resolve(strict=True)
+                        if not target.is_relative_to(root) or ".git" in target.parts:
+                            return None
+                        digest.update(os.fsencode(os.readlink(entry.path)) + b"\0")
+                    elif stat.S_ISDIR(info.st_mode):
+                        pending.append(entry.path)
+                    elif stat.S_ISREG(info.st_mode):
+                        with open(entry.path, "rb", buffering=0) as stream:
+                            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                                return None
+                            if info.st_size <= 1048576:
+                                digest.update(hashlib.sha256(stream.read()).digest())
+                            else:
+                                digest.update(
+                                    hashlib.file_digest(stream, "sha256").digest()
+                                )
+                    else:
+                        return None
+        return digest.hexdigest()
+    except (OSError, RuntimeError, ValueError, ContractError, AttributeError):
+        return None
+
+
+def _frontend_business_inputs(repository_root: Path, names: set[str]) -> str | None:
+    """One fresh, owner-observed runtime for the complete selected set."""
+    if not names:
+        return None
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "apps/anshin-frontend/scripts/team-care-proxy-runtime/run.py",
+                "business-inputs",
+            ],
+            cwd=repository_root,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=120,
+        )
+        digest = result.stdout.strip()
+        return digest if re.fullmatch("[0-9a-f]{64}", digest) else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def _check_runtime_inputs(
     repository_root: Path,
     plan: dict[str, Any],
@@ -4244,12 +4433,17 @@ def _check_runtime_inputs(
             runtime_declarations = {}
         if not isinstance(declarations, dict):
             declarations = {}
-    if frontend and set(definitions) & {
-        "root-local-quality-policy",
-        "root-generated-url-glossary",
-    }:
+    business = set()
+    analysis = "root-workspace-analysis"
+    analysis_input = None
+    if frontend and any(
+        name.startswith("frontend:business:")
+        or name
+        in {"root-local-quality-policy", "root-generated-url-glossary", analysis}
+        for name in definitions
+    ):
         try:
-            frontend_reads = json.loads(
+            owners = json.loads(
                 subprocess.check_output(
                     [
                         "node",
@@ -4261,7 +4455,25 @@ def _check_runtime_inputs(
                     cwd=repository_root,
                     stderr=subprocess.DEVNULL,
                 )
-            ).get("runtime_reads", {})
+            )
+            frontend_reads = owners.get("runtime_reads", {})
+            runtime = owners.get("reuse_runtime")
+            if (
+                analysis in definitions
+                and isinstance(runtime, dict)
+                and runtime.get(analysis) == "local-static-v1"
+            ):
+                analysis_input = _workspace_analysis_inputs(repository_root)
+            if (
+                isinstance(runtime, dict)
+                and "frontend:test:team-care-proxy-business" not in definitions
+            ):
+                business = {
+                    name
+                    for name in definitions
+                    if name.startswith("frontend:business:")
+                    and runtime.get(name) == "synthetic-proxy-v1"
+                }
             if not isinstance(frontend_reads, dict):
                 frontend_reads = {}
             declarations = {
@@ -4307,6 +4519,10 @@ def _check_runtime_inputs(
         for k, v in os.environ.items()
         if k not in routing
     }
+    if frontend and _frontend_wsl_relay(os.environ.get("WSL_INTEROP", "")):
+        # Distinct from missing, foreign and overridden sockets. Keep WSLENV,
+        # PATH, distribution and every other inherited input unchanged.
+        ambient_environment["WSL_INTEROP"] = "local-wsl-relay-v1"
     openapi_input = None
     if (
         "openapi-contract-regressions" in definitions
@@ -4314,6 +4530,7 @@ def _check_runtime_inputs(
         and "openapi-contract-regressions" in read_inputs
     ):
         openapi_input = _core_openapi_input_fingerprint(repository_root, routing)
+    business_input = _frontend_business_inputs(repository_root, business)
     observed = {}
     for name, definition in definitions.items():
         env = dict(ambient_environment)
@@ -4326,19 +4543,28 @@ def _check_runtime_inputs(
                 and name in {"root-local-quality-policy", "root-generated-url-glossary"}
             )
         )
+        if name == analysis:
+            reusable = analysis_input is not None and "unknown" not in tools.values()
+            env["workspace_analysis"] = analysis_input
         if name == "openapi-contract-regressions":
             # This Core/Study tree carrier is not read by this OpenAPI consumer.
             # Other controls retain the existing ambient environment binding.
             env.pop("CORE_STUDY_EXPECTED_INDEX_TREE", None)
             env["openapi_contract_input"] = openapi_input
             reusable = reusable and openapi_input is not None
-        # External business images/DB/source are not inferable from a local
-        # source plan. Until their owner records complete immutable inputs, run.
+        # Business owners keep the full tracked tree in their definition.
+        # Never upgrade a legacy batch, unknown runtime or non-synthetic run.
         if (
             name.startswith("frontend:business:")
             or name == "frontend:test:team-care-proxy-business"
         ):
-            reusable = False
+            reusable = (
+                name in business
+                and business_input is not None
+                and "unknown" not in tools.values()
+            )
+            if reusable:
+                env["synthetic_proxy_runtime"] = business_input
         if name in {"root-document-governance", "document-governance-distribution"}:
             reusable = False  # foreign live document inputs are a separate owner
         if name in read_inputs:
@@ -5042,6 +5268,308 @@ def validate_root(
     return count
 
 
+def commit_route(root: Path) -> str:
+    """Describe the single owner without running a hook or mutating Git config."""
+    hook = Path(
+        os.fsdecode(
+            distribution_git(
+                root,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "hooks/pre-commit",
+            )
+        ).strip()
+    )
+    if hook.is_symlink():
+        raise ContractError("review the symlinked pre-commit hook before selection")
+    if hook.is_file() and os.access(hook, os.X_OK):
+        if hook not in (
+            root / ".githooks/pre-commit",
+            root / "apps/anshin-frontend/.husky/pre-commit",
+        ):
+            raise ContractError("pre-commit owner is not registered")
+        return "pre-commit"
+    if not distribution_git(root, "diff", "--cached", "--name-only", "-z", "--"):
+        return "none"
+    if distribution_git(root, "diff", "--name-only", "-z", "--") or distribution_git(
+        root, "ls-files", "--others", "--exclude-standard", "-z"
+    ):
+        raise ContractError("cannot bind staged documents to a different working tree")
+    records = distribution_git(
+        root, "diff", "--cached", "--raw", "--no-renames", "-z", "--"
+    ).split(b"\0")
+    if records.pop() or len(records) % 2 or not records:
+        raise ContractError("unrecognized staged changes")
+    for meta, raw in zip(records[::2], records[1::2]):
+        file = os.fsdecode(raw)
+        if (
+            not re.fullmatch(
+                rb":(?:100644|000000) 100644 [0-9a-f]+ [0-9a-f]+ [AM]", meta
+            )
+            or not re.fullmatch(r"(?:AGENTS\.md|README\.md|documents/.+\.md)", file)
+            or re.search(
+                r"(?i)(?:generated|_governance|quality|release|openapi|build[_-]check|policy|workflow|/api/)",
+                file,
+            )
+        ):
+            return "plan"
+    return "documents-only"
+
+
+def _worktree_prior(directory: Path) -> Path | None:
+    """Only the last automatically routed attempt in this worktree can supply a result."""
+    attempts = [
+        p
+        for p in directory.glob("anshin-check.*")
+        if re.fullmatch(r"anshin-check\.[0-9]{19}\.[a-z0-9_]{8}", p.name)
+    ]
+    if not attempts:
+        return None
+    latest = max(attempts)
+    stamp = latest.name.split(".")[1]
+    if (
+        int(stamp) >= time.time_ns()
+        or sum(p.name.split(".")[1] == stamp for p in attempts) != 1
+    ):
+        return None
+
+    def private(path, kind):
+        info = path.lstat()
+        return (
+            kind(info.st_mode)
+            and info.st_uid == os.getuid()
+            and not info.st_mode & 0o077
+            and (kind is stat.S_ISDIR or info.st_nlink == 1)
+        )
+
+    try:
+        if not private(latest, stat.S_ISDIR):
+            return None
+        raw = latest / "result.json"
+        if not private(raw, stat.S_ISREG):
+            return None
+        result = json.loads(raw.read_bytes())
+        raw_hash = result.pop("result_sha256")
+        if raw_hash != hashlib.sha256(_quality_plan_json(result)).hexdigest():
+            return None
+        if not result["identities"].get("check_inputs"):
+            return None
+        if not result.get("execution", {}).get("reuse_assignments"):
+            return raw
+        bound = latest / "bound.json"
+        if not private(bound, stat.S_ISREG):
+            return None
+        data = json.loads(bound.read_bytes())
+        sources = data["composition"]["sources"]
+        # Leave space for the next leaf under the v2 binder's 32-source limit.
+        if not isinstance(sources, list) or not 1 <= len(sources) < 32:
+            return None
+        last = sources[-1]["bound_result"]
+        if last["source_result_sha256"] != raw_hash:
+            return None
+        if any(
+            last[key] != result[key]
+            for key in ("execution", "status", "checks", "revision")
+        ):
+            return None
+        if (
+            data["revision"] != result["revision"]
+            or data["status"] != result["status"]
+            or data["identities"]["tree"] != result["identities"]["tree"]
+            or data["identities"]["executed_plan_sha256"] != result["check_plan_sha256"]
+        ):
+            return None
+        return bound
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def _automatic_check(root: Path, args: list[str]) -> int:
+    """Route ordinary checks through the existing selector, writer and content binder."""
+    if args != ["--auto"] and not (len(args) == 3 and args[:2] == ["--auto", "--plan"]):
+        return 2
+    env = dict(os.environ)
+    # Explicit caller-owned attempts retain their existing output and binding contract.
+    if (
+        env.get("ANSHIN_BUILD_CHECK_RESULT_PATH")
+        or "ANSHIN_BUILD_CHECK_PRIOR_RESULT_PATH" in env
+    ):
+        return 2
+    env["ANSHIN_BUILD_CHECK_PRIOR_RESULT_PATH"] = ""
+    frontend = (root / "apps/anshin-frontend/scripts/select-build-check.js").is_file()
+
+    def git(*cmd):
+        return os.fsdecode(distribution_git(root, *cmd)).strip()
+
+    def run():
+        return subprocess.run(
+            ["bash", "scripts/build_check.sh", *args], cwd=root, env=env
+        ).returncode
+
+    external = frontend or not (root / "sh/change_check.py").is_file()
+    if external:
+        common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        authority = Path(
+            env.get("ANSHIN_GOVERNANCE_ROOT") or common.parent.parent / "anshin"
+        ).resolve()
+    else:
+        authority = root
+    selector = authority / "sh/change_check.py"
+    binder = authority / "sh/release_bundle.py"
+    if not (selector.is_file() and binder.is_file()):
+        return run()
+    staged = env.get("ANSHIN_BUILD_CHECK_CALLER") == "pre-commit"
+    if external and (staged or git("status", "--porcelain")):
+        return run()
+    head = git("rev-parse", "HEAD")
+    try:
+        base = git("merge-base", head, "origin/main")
+    except (ContractError, subprocess.CalledProcessError):
+        return run()
+    if not staged and base == head:
+        return run()
+    env["ANSHIN_GOVERNANCE_ROOT"] = str(authority)
+    directory = Path(git("rev-parse", "--absolute-git-dir"))
+    prior = _worktree_prior(directory)
+    attempt = Path(
+        tempfile.mkdtemp(dir=directory, prefix=f"anshin-check.{time.time_ns():019d}.")
+    )
+    raw = attempt / "result.json"
+    env["ANSHIN_BUILD_CHECK_RESULT_PATH"] = str(raw)
+    print(f"[build-check] result destination={raw}", file=sys.stderr, flush=True)
+    select = [sys.executable, str(selector), "--repo", str(root), "--base", base]
+    select += ["--staged"] if staged else ["--head", head, "--execution-only"]
+    planned = None
+    previous = None
+    if prior is not None:
+        # Keep only a validated, immutable snapshot for identical retries.
+        try:
+            previous = prior.read_bytes()
+            validated = subprocess.run(
+                [*select, "--prior-result", str(prior)],
+                cwd=authority,
+                env=env,
+                capture_output=True,
+            )
+            if (
+                validated.returncode
+                or prior.read_bytes() != previous
+                # After an intervening attempt, a recovery can produce the
+                # same deterministic leaf as an older retry. The v2 binder
+                # cannot represent it twice. Start fresh before executing,
+                # never overwrite the intervening failure with an old pass.
+                or any(
+                    leaf.get("source_revision") == head
+                    and leaf.get("execution", {}).get("reuse_assignments")
+                    and leaf["identities"]["executed_plan_sha256"]
+                    == json.loads(validated.stdout)["plan_sha256"]
+                    for source in json.loads(previous)
+                    .get("composition", {})
+                    .get("sources", [])[:-1]
+                    for leaf in [source["bound_result"]]
+                )
+                or (
+                    len(args) == 3
+                    and json.loads(Path(args[2]).read_bytes())
+                    != json.loads(validated.stdout)
+                )
+            ):
+                prior = None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            prior = None
+        if prior is None:
+            print(
+                "[build-check] automatic prior unavailable or scope changed",
+                file=sys.stderr,
+            )
+        else:
+            planned = validated.stdout
+            env["ANSHIN_BUILD_CHECK_PRIOR_RESULT_PATH"] = str(prior)
+            print(f"[build-check] verified prior={prior}", file=sys.stderr, flush=True)
+    if frontend and len(args) == 1:
+        # Include base-only obligations even on the first run or after an invalid prior.
+        if planned is None:
+            produced = subprocess.run(
+                select, cwd=authority, env=env, stdout=subprocess.PIPE
+            )
+            if produced.returncode:
+                return produced.returncode
+            planned = produced.stdout
+        with tempfile.TemporaryDirectory() as temp:
+            plan = Path(temp) / "plan.json"
+            with plan.open("xb") as stream:
+                plan.chmod(0o600)
+                stream.write(planned)
+            args += ["--plan", str(plan)]
+            rc = run()
+    else:
+        rc = run()
+    if not raw.is_file():
+        return rc or 1
+    if prior is None:
+        return rc
+    result = json.loads(raw.read_bytes())
+    if not result.get("execution", {}).get("reuse_assignments"):
+        return rc
+    # Raw results describe what ran. A composed result is required for
+    # the next attempt to retain previously qualified leaves.
+    bound = attempt / "bound.json"
+    # A deterministic retry may produce exactly the same leaf. The binder
+    # rejects duplicate leaves. Carry forward only the verified last composition
+    # when both the raw attempt and its validated binding are unchanged.
+    if (
+        prior.name == "bound.json"
+        and previous is not None
+        and prior.read_bytes() == previous
+        and raw.read_bytes() == (prior.parent / "result.json").read_bytes()
+        and json.loads(previous)["composition"]["sources"][-1]["bound_result"][
+            "source_result_sha256"
+        ]
+        == result["result_sha256"]
+        and hashlib.sha256(
+            _quality_plan_json(
+                {k: v for k, v in result.items() if k != "result_sha256"}
+            )
+        ).hexdigest()
+        == result["result_sha256"]
+    ):
+        with os.fdopen(
+            os.open(bound, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+        ) as stream:
+            stream.write(previous)
+        print(f"[build-check] bound result={bound}", file=sys.stderr, flush=True)
+        return rc
+    bind_env = dict(env)
+    bind_env.pop("ANSHIN_BUILD_CHECK_PRIOR_RESULT_PATH", None)
+    bind_env.pop("ANSHIN_BUILD_CHECK_RESULT_PATH", None)
+    binding = subprocess.run(
+        [
+            sys.executable,
+            str(binder),
+            "bind-check-result",
+            "--repo",
+            str(root),
+            "--base",
+            base,
+            "--reviewed",
+            head,
+            "--source",
+            str(raw),
+            "--prior-result",
+            str(prior),
+            "--output",
+            str(bound),
+        ],
+        cwd=authority,
+        env=bind_env,
+        stdout=subprocess.DEVNULL,
+    )
+    if binding.returncode == 0:
+        print(f"[build-check] bound result={bound}", file=sys.stderr, flush=True)
+    return rc or binding.returncode
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repository-root", type=Path, required=True)
@@ -5057,6 +5585,8 @@ def main() -> int:
     mode.add_argument("--timing-start", nargs="+")
     mode.add_argument("--timing-end", nargs=2)
     mode.add_argument("--summarize-timing", nargs="+", type=Path)
+    mode.add_argument("--commit-route", action="store_true")
+    mode.add_argument("--automatic-check", nargs=argparse.REMAINDER)
     mode.add_argument("--build-check-profile", action="store_true")
     mode.add_argument("--test-build-check-profile", action="store_true")
     mode.add_argument("--build-check-plan", action="store_true")
@@ -5073,6 +5603,15 @@ def main() -> int:
     parser.add_argument("plan_paths", nargs="*")
     args = parser.parse_args()
     repository_root = args.repository_root.resolve()
+    if args.commit_route:
+        try:
+            print(commit_route(repository_root))
+            return 0
+        except (ContractError, OSError) as exc:
+            print(f"[commit-route] {exc}", file=sys.stderr)
+            return 2
+    if args.automatic_check is not None:
+        return _automatic_check(repository_root, args.automatic_check)
     if args.summarize_timing is not None:
         print(
             json.dumps(

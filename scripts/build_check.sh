@@ -13,6 +13,12 @@ cd "$ROOT_DIR"
 # anshin-quality-plan-dependency: scripts/test_document_governance_guard.sh
 
 
+if [[ $# -eq 3 && "$1" == --auto && "$2" == --plan &&
+      -n "${ANSHIN_GOVERNANCE_ROOT:-}" && -z "${ANSHIN_BUILD_CHECK_RESULT_PATH:-}" &&
+      -z "${ANSHIN_BUILD_CHECK_PRIOR_RESULT_PATH+x}" && -z "${ANSHIN_BUILD_CHECK_CALLER:-}" &&
+      -f "$ANSHIN_GOVERNANCE_ROOT/sh/change_check.py" && -f "$ANSHIN_GOVERNANCE_ROOT/sh/release_bundle.py" ]]; then
+  exec python3 -B "$ROOT_DIR/scripts/document_governance_portable.py" --repository-root "$ROOT_DIR" --automatic-check "$@"
+fi
 if [[ "${1:-}" == "--print-plan" ]]; then
   shift
   [[ "${1:-}" == "--" ]] && shift
@@ -134,7 +140,9 @@ if [[ "${1:-}" == "--document-distribution" ]]; then
   git diff --no-ext-diff --no-textconv --check "$DISTRIBUTION_BASE...HEAD" --
   git diff --no-ext-diff --no-textconv --cached --check --
   git diff --no-ext-diff --no-textconv --check --
-  bash -n scripts/build_check.sh scripts/run_document_governance_guard.sh scripts/test_document_governance_guard.sh
+  for script in scripts/build_check.sh scripts/run_document_governance_guard.sh scripts/test_document_governance_guard.sh; do
+    bash -n "$script" || exit $?
+  done
   bash scripts/run_document_governance_guard.sh --with-portable-self-test
   [[ "$(bash scripts/run_document_governance_guard.sh --build-check-profile)" == "$DISTRIBUTION_SELECTION" ]] || {
     echo "[build_check] ERROR: distribution inputs changed during verification" >&2
