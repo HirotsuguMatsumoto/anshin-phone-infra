@@ -226,7 +226,7 @@ def timing_not_run(phase, check_ids, *, reason, context=None):
         pass
 
 
-def timing_result_rows(result, spans, decisions, not_run):
+def timing_result_rows(result, spans, decisions, not_run, attempts):
     # Read only the owner's typed ledger. This report cannot authorize reuse.
     if result.get("schema") != "anshin.check-results.v2":
         raise ValueError("expected a v2 check result")
@@ -255,6 +255,10 @@ def timing_result_rows(result, spans, decisions, not_run):
         or any(not re.fullmatch("[0-9a-f]{64}", source) for source in reused.values())
     ):
         raise ValueError("inconsistent result assignments")
+    # A result identifies a plan, not a particular invocation. Never
+    # attribute another attempt's duration or decisions to the supplied result.
+    tokens = attempts.get(plan, set())
+    linked = len(tokens) == 1 and None not in tokens
     rows = []
     for check in result["checks"]:
         name = check["name"]
@@ -262,7 +266,9 @@ def timing_result_rows(result, spans, decisions, not_run):
         matches = [
             s
             for s in spans
-            if s.get("plan_sha256") == plan
+            if linked
+            and s.get("parent_span_id") in tokens
+            and s.get("plan_sha256") == plan
             and s.get("check_ids") == [name]
             and s.get("phase")
             not in {"build.canonical", "build.inputs", "build.change-plan"}
@@ -277,7 +283,9 @@ def timing_result_rows(result, spans, decisions, not_run):
         observations = {
             item.get("source_result_sha256")
             for observation in decisions
-            if observation.get("plan_sha256") == plan
+            if linked
+            and observation.get("parent_span_id") in tokens
+            and observation.get("plan_sha256") == plan
             for item in observation["checks"]
             if item.get("name") == name
         }
@@ -291,10 +299,15 @@ def timing_result_rows(result, spans, decisions, not_run):
                     matches[0].get("duration_ms") if state == "executed" else None
                 ),
                 "source_result_sha256": source,
-                "reuse_log_matches": observations == ({source} if source else set()),
+                "reuse_log_matches": (
+                    observations == ({source} if source else set()) if linked else None
+                ),
                 "eligible": inputs.get("reusable") is True,
                 "not_run_observed": any(
-                    d.get("plan_sha256") == plan and name in d.get("check_ids", [])
+                    linked
+                    and d.get("parent_span_id") in tokens
+                    and d.get("plan_sha256") == plan
+                    and name in d.get("check_ids", [])
                     for d in not_run
                 ),
             }
@@ -305,7 +318,7 @@ def timing_result_rows(result, spans, decisions, not_run):
 def summarize_timing_logs(paths, *, result=None):
     """Read observations without deriving success, critical path or missing time."""
     starts, ends, reused, not_run = {}, {}, [], []
-    seen, reasons = set(), {}
+    seen, reasons, selections, attempts = set(), {}, [], {}
     fields = {
         "span_id",
         "parent_span_id",
@@ -344,21 +357,48 @@ def summarize_timing_logs(paths, *, result=None):
                     if isinstance(owner, str) and isinstance(plan, str)
                     else None
                 )
-                if row.get("state") == "selection" and scope:
-                    if isinstance(row.get("reasons"), dict):
-                        reasons.setdefault(plan, {}).update(
-                            {
-                                key: value
-                                for key, value in row["reasons"].items()
-                                if isinstance(value, str)
-                                and re.fullmatch("[a-z-]{1,50}", value)
-                            }
-                        )
-                if row.get("state") == "reused":
-                    # Historical logs lack a parent token. Infer it only inside
-                    # one unambiguous active canonical span, never across retries.
-                    candidates = active.get(scope, set())
+                # Keep explicit parentage or a single live owner. Some native
+                # owners begin their canonical span before they know the plan.
+                candidates = (
+                    active.get(owner, set()) if isinstance(owner, str) else set()
+                )
+                parent = row.get("parent_span_id")
+                if not isinstance(parent, str) or not re.fullmatch(
+                    r"[a-f0-9]{32}", parent
+                ):
                     parent = next(iter(candidates)) if len(candidates) == 1 else None
+                state = row.get("state")
+                if (
+                    scope
+                    and row.get("phase") == "build.canonical"
+                    and state in ("start", "end")
+                ):
+                    token = row.get("span_id")
+                    if isinstance(token, str):
+                        attempts.setdefault(plan, set()).add(token)
+                elif scope and (
+                    state in ("selection", "reused", "not_run")
+                    or row.get("phase") == "build.check"
+                ):
+                    attempts.setdefault(plan, set()).add(parent)
+                if state == "selection" and scope:
+                    if isinstance(row.get("reasons"), dict):
+                        values = {
+                            key: value
+                            for key, value in row["reasons"].items()
+                            if isinstance(value, str)
+                            and re.fullmatch("[a-z-]{1,50}", value)
+                        }
+                        selections.append(
+                            dict(
+                                owner_root_id=owner,
+                                plan_sha256=plan,
+                                parent_span_id=parent,
+                                reasons=values,
+                            )
+                        )
+                        reasons.setdefault(plan, {}).update(values)
+                if state == "reused":
                     checks = []
                     for item in (
                         row["checks"] if isinstance(row.get("checks"), list) else []
@@ -390,6 +430,7 @@ def summarize_timing_logs(paths, *, result=None):
                             }
                         )
                 elif row.get("state") == "not_run":
+                    row["parent_span_id"] = parent
                     not_run.append(
                         {
                             key: row[key]
@@ -409,8 +450,8 @@ def summarize_timing_logs(paths, *, result=None):
                 elif isinstance(row.get("span_id"), str) and re.fullmatch(
                     r"[a-f0-9]{32}", row["span_id"]
                 ):
-                    if scope and row.get("phase") == "build.canonical":
-                        spans = active.setdefault(scope, set())
+                    if isinstance(owner, str) and row.get("phase") == "build.canonical":
+                        spans = active.setdefault(owner, set())
                         if row.get("state") == "start":
                             spans.add(row["span_id"])
                         elif row.get("state") == "end":
@@ -426,9 +467,14 @@ def summarize_timing_logs(paths, *, result=None):
     completed = [ends[key] for key in starts if key in ends]
     return {
         "observation_only": True,
-        "selection_reasons": reasons,
+        "selection_reasons": {
+            plan: values
+            for plan, values in reasons.items()
+            if len(attempts[plan]) == 1 and None not in attempts[plan]
+        },
+        "selection_observations": selections,
         "result_checks": (
-            timing_result_rows(result, completed, reused, not_run)
+            timing_result_rows(result, completed, reused, not_run, attempts)
             if result is not None
             else []
         ),

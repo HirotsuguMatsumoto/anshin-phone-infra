@@ -1,6 +1,6 @@
 {
   "ai_policy_block_sha256": "aac52e32b2df39cf240529ab8e6ede6e07325db7acab945d7bfa748d310a2195",
-  "checker_sha256": "f1fc0f5b4784d08290382c046e0d8ed629abf1a2c6dbce9d1b54380bbf96e27c",
+  "checker_sha256": "1a65084d357858f02883f4f488ec8a8760c70563b6649bb3ab3067145c33802f",
   "contract_version": "2026-09-03.1",
   "guard_test_sha256": "65eeb840ae4e8fe1b2bafdc5432f82389b131fa57716f69fd4e9b32564220022",
   "required_ai_policy_doc_id": "anshin.governance.ai-driven-development",
