@@ -226,9 +226,86 @@ def timing_not_run(phase, check_ids, *, reason, context=None):
         pass
 
 
-def summarize_timing_logs(paths):
+def timing_result_rows(result, spans, decisions, not_run):
+    # Read only the owner's typed ledger. This report cannot authorize reuse.
+    if result.get("schema") != "anshin.check-results.v2":
+        raise ValueError("expected a v2 check result")
+    unsigned = dict(result)
+    expected = unsigned.pop("result_sha256", None)
+    if expected != hashlib.sha256(_quality_plan_json(unsigned)).hexdigest():
+        raise ValueError("inconsistent result contents")
+    plan = result["check_plan_sha256"]
+    if (
+        not re.fullmatch("[a-f0-9]{64}", plan)
+        or plan != result["identities"]["plan_sha256"]
+    ):
+        raise ValueError("inconsistent result plan")
+    executed = set(result["execution"]["run_checks"])
+    reused = {
+        item["name"]: item["source_result_sha256"]
+        for item in result["execution"]["reuse_assignments"]
+    }
+    names = [check["name"] for check in result["checks"]]
+    if (
+        executed.intersection(reused)
+        or set(names) != executed.union(reused)
+        or len(names) != len(set(names))
+        or len(executed) != len(result["execution"]["run_checks"])
+        or len(reused) != len(result["execution"]["reuse_assignments"])
+        or any(not re.fullmatch("[0-9a-f]{64}", source) for source in reused.values())
+    ):
+        raise ValueError("inconsistent result assignments")
+    rows = []
+    for check in result["checks"]:
+        name = check["name"]
+        status = check["status"]
+        matches = [
+            s
+            for s in spans
+            if s.get("plan_sha256") == plan
+            and s.get("check_ids") == [name]
+            and s.get("phase")
+            not in {"build.canonical", "build.inputs", "build.change-plan"}
+        ]
+        source = reused.get(name)
+        if source:
+            state = "reused"
+        elif status in ("not_run", "not-run", "skipped") or name not in executed:
+            state = "not_run"
+        else:
+            state = "executed" if len(matches) == 1 else "no_unique_measurement"
+        observations = {
+            item.get("source_result_sha256")
+            for observation in decisions
+            if observation.get("plan_sha256") == plan
+            for item in observation["checks"]
+            if item.get("name") == name
+        }
+        inputs = result["identities"].get("check_inputs", {}).get(name, {})
+        rows.append(
+            {
+                "name": name,
+                "status": status,
+                "state": state,
+                "duration_ms": (
+                    matches[0].get("duration_ms") if state == "executed" else None
+                ),
+                "source_result_sha256": source,
+                "reuse_log_matches": observations == ({source} if source else set()),
+                "eligible": inputs.get("reusable") is True,
+                "not_run_observed": any(
+                    d.get("plan_sha256") == plan and name in d.get("check_ids", [])
+                    for d in not_run
+                ),
+            }
+        )
+    return rows
+
+
+def summarize_timing_logs(paths, *, result=None):
     """Read observations without deriving success, critical path or missing time."""
     starts, ends, reused, not_run = {}, {}, [], []
+    seen, reasons = set(), {}
     fields = {
         "span_id",
         "parent_span_id",
@@ -248,6 +325,7 @@ def summarize_timing_logs(paths):
         "inputs_sha256",
     }
     for path in paths:
+        active = {}
         with Path(path).open(encoding="utf-8", errors="replace") as stream:
             for line in stream:
                 try:
@@ -259,19 +337,58 @@ def summarize_timing_logs(paths):
                     or row.get("event") != "execution-timing.v1"
                 ):
                     continue
+                owner = row.get("owner_root_id")
+                plan = row.get("plan_sha256")
+                scope = (
+                    (owner, plan)
+                    if isinstance(owner, str) and isinstance(plan, str)
+                    else None
+                )
+                if row.get("state") == "selection" and scope:
+                    if isinstance(row.get("reasons"), dict):
+                        reasons.setdefault(plan, {}).update(
+                            {
+                                key: value
+                                for key, value in row["reasons"].items()
+                                if isinstance(value, str)
+                                and re.fullmatch("[a-z-]{1,50}", value)
+                            }
+                        )
                 if row.get("state") == "reused":
-                    reused.append(
-                        {
-                            key: row[key]
-                            for key in (
-                                "checks",
-                                "phase",
-                                "plan_sha256",
-                                "owner_root_id",
-                            )
-                            if key in row
-                        }
-                    )
+                    # Historical logs lack a parent token. Infer it only inside
+                    # one unambiguous active canonical span, never across retries.
+                    candidates = active.get(scope, set())
+                    parent = next(iter(candidates)) if len(candidates) == 1 else None
+                    checks = []
+                    for item in (
+                        row["checks"] if isinstance(row.get("checks"), list) else []
+                    ):
+                        if not isinstance(item, dict):
+                            continue
+                        name, source = item.get("name"), item.get(
+                            "source_result_sha256"
+                        )
+                        if (
+                            not isinstance(name, str)
+                            or not isinstance(source, str)
+                            or not re.fullmatch("[0-9a-f]{64}", source)
+                        ):
+                            continue
+                        key = (scope, parent, name, source)
+                        if parent and key in seen:
+                            continue
+                        seen.add(key)
+                        checks.append({"name": name, "source_result_sha256": source})
+                    if checks:
+                        reused.append(
+                            {
+                                "phase": row.get("phase"),
+                                "owner_root_id": owner,
+                                "plan_sha256": plan,
+                                "parent_span_id": parent,
+                                "checks": checks,
+                            }
+                        )
                 elif row.get("state") == "not_run":
                     not_run.append(
                         {
@@ -292,6 +409,12 @@ def summarize_timing_logs(paths):
                 elif isinstance(row.get("span_id"), str) and re.fullmatch(
                     r"[a-f0-9]{32}", row["span_id"]
                 ):
+                    if scope and row.get("phase") == "build.canonical":
+                        spans = active.setdefault(scope, set())
+                        if row.get("state") == "start":
+                            spans.add(row["span_id"])
+                        elif row.get("state") == "end":
+                            spans.discard(row["span_id"])
                     if row.get("state") == "start":
                         starts[row["span_id"]] = {
                             key: value for key, value in row.items() if key in fields
@@ -300,10 +423,17 @@ def summarize_timing_logs(paths):
                         ends[row["span_id"]] = {
                             key: value for key, value in row.items() if key in fields
                         }
+    completed = [ends[key] for key in starts if key in ends]
     return {
         "observation_only": True,
+        "selection_reasons": reasons,
+        "result_checks": (
+            timing_result_rows(result, completed, reused, not_run)
+            if result is not None
+            else []
+        ),
         "nested_intervals_are_not_additive": True,
-        "completed_spans": [ends[key] for key in starts if key in ends],
+        "completed_spans": completed,
         "incomplete_spans": [starts[key] for key in starts if key not in ends],
         "orphan_end_count": len(set(ends) - set(starts)),
         "reuse_decisions": reused,
@@ -3099,6 +3229,49 @@ def _document_distribution_eligible(repository_root: Path, paths: list[str]) -> 
     )
 
 
+def explain_quality_plan(repository_root, plan, change_id=None):
+    """Read-only view. Keep this object distinct from an executable plan."""
+    view = {
+        key: plan.get(key)
+        for key in (
+            "profile",
+            "risk",
+            "owner_ids",
+            "selected_checks",
+            "reasons",
+            "requires_full",
+            "requires_fixed_sha",
+            "paths",
+        )
+    }
+    view.update(
+        qualification=False,
+        reuse="decided-at-execution",
+        integration="explicit-instruction-required",
+        release="anshin.release.impact-gate",
+    )
+    if change_id:
+        if not re.fullmatch("[a-zA-Z0-9_-]+", change_id):
+            raise ContractError("invalid change contract name")
+        root = Path(
+            os.environ.get("ANSHIN_GOVERNANCE_ROOT") or repository_root
+        ).resolve()
+        contract = root / "documents/specs/changes" / (change_id + ".change.yaml")
+        if contract.resolve() != contract or not contract.is_file():
+            raise ContractError("change contract is missing or redirected")
+        # The repository stores change contracts as JSON-compatible YAML.
+        data = json.loads(contract.read_text(encoding="utf-8"))
+        view.update(
+            change_id=data["change_id"],
+            owner=data["owner"],
+            base_commits=data["concurrency"]["base_commits"],
+            change_risk=data["risk_level"],
+            production_change=data["production_change"],
+            monitoring_owner=data["monitoring"]["owner"],
+        )
+    return view
+
+
 def distribution_quality_plan(
     repository_root: Path, paths: list[str] | None = None
 ) -> dict[str, Any]:
@@ -3786,6 +3959,7 @@ def check_input_definitions(
             in {"frontend:app-full", "frontend:app-fast", "root-workspace-analysis"}
             or name.startswith("frontend:business:")
             or name == "frontend:test:team-care-proxy-business"
+            or name == "source-contract-regressions"
         ):
             sources = set(records)
         if name.startswith("tests."):
@@ -3796,7 +3970,11 @@ def check_input_definitions(
                 if str(parent) != "." and str(parent / "__init__.py") in records
             )
             sources |= imported_sources(roots)
-        elif name in core_checks and reads is not None:
+        elif (
+            name in core_checks
+            and reads is not None
+            and name != "source-contract-regressions"
+        ):
             if not (
                 name == "openapi-contract-regressions"
                 and core_reuse_runtime.get(name) == "local-process"
@@ -4059,7 +4237,7 @@ def check_runtime_inputs(
         return result
 
 
-def _core_openapi_pytest_inputs_known(repository_root: Path) -> bool:
+def _core_openapi_pytest_inputs_known(repository_root: Path, *, extra=()) -> bool:
     """Unknown pytest loaders/configuration disable reuse, never execution."""
 
     def durations_only(value: Any) -> bool:
@@ -4085,6 +4263,7 @@ def _core_openapi_pytest_inputs_known(repository_root: Path) -> bool:
             repository_root,
             repository_root / "tests",
             repository_root / "tests/scripts",
+            *extra,
         ):
             for name in (
                 "pytest.toml",
@@ -4210,6 +4389,7 @@ def _workspace_analysis_inputs(root: Path) -> str | None:
             "apps/anshin-frontend/.model-gen-cache.json",
         }
         generated_dirs = {
+            "apps/anshin-frontend/build",
             "apps/anshin-study/dist",
             "apps/anshin-frontend/storybook-static",
             "apps/anshin-study/test-results",
@@ -4219,6 +4399,27 @@ def _workspace_analysis_inputs(root: Path) -> str | None:
         for name in filter(None, ignored.split(b"\0")):
             relative = Path(os.fsdecode(name))
             path = root / relative
+            if relative.as_posix() == "apps/anshin-frontend/tmp":
+                # Only an empty, ordinary coordination lock can be ignored.
+                if path.resolve(strict=True) != path or not path.is_dir():
+                    return None
+                for entry in path.iterdir():
+                    if (
+                        entry.name != "compiled-business-build.lock"
+                        or entry.is_symlink()
+                        or not entry.is_file()
+                        or entry.stat().st_size
+                    ):
+                        return None
+                continue
+            if relative.name == ".vercel" and relative.parent == Path("."):
+                if (
+                    path.resolve(strict=True) != path
+                    or not path.is_dir()
+                    or any(path.iterdir())
+                ):
+                    return None
+                continue
             if relative.as_posix() in generated_files:
                 if path.resolve(strict=True) != path or not path.is_file():
                     return None
@@ -4303,6 +4504,10 @@ def _workspace_analysis_inputs(root: Path) -> str | None:
 
 
 def _frontend_business_inputs(repository_root: Path, names: set[str]) -> str | None:
+    return _frontend_runtime_digest(repository_root, names, "business-inputs")
+
+
+def _frontend_runtime_digest(repository_root, names, operation):
     """One fresh, owner-observed runtime for the complete selected set."""
     if not names:
         return None
@@ -4312,7 +4517,7 @@ def _frontend_business_inputs(repository_root: Path, names: set[str]) -> str | N
                 sys.executable,
                 "-B",
                 "apps/anshin-frontend/scripts/team-care-proxy-runtime/run.py",
-                "business-inputs",
+                operation,
             ],
             cwd=repository_root,
             text=True,
@@ -4425,6 +4630,9 @@ def _check_runtime_inputs(
     ownership = repository_root / "config/quality-gate-test-ownership.json"
     if not ownership.is_file():
         ownership = repository_root / "config/quality_gate/heavy_test_inventory.json"
+    auth_catalog = repository_root / "config/quality_gate/test_ownership.json"
+    if not ownership.is_file() and auth_catalog.is_file():
+        ownership = auth_catalog
     if ownership.is_file():
         catalog = json.loads(ownership.read_text())
         runtime_declarations = catalog.get("reuse_runtime", {})
@@ -4433,11 +4641,18 @@ def _check_runtime_inputs(
             runtime_declarations = {}
         if not isinstance(declarations, dict):
             declarations = {}
+        if ownership == auth_catalog:
+            runtime_declarations = {
+                name: kind
+                for name, kind in runtime_declarations.items()
+                if name in ("python-compile", "shell-syntax")
+            }
     business = set()
+    suites = set()
     analysis = "root-workspace-analysis"
     analysis_input = None
     if frontend and any(
-        name.startswith("frontend:business:")
+        name.startswith(("frontend:business:", "root-workspace-"))
         or name
         in {"root-local-quality-policy", "root-generated-url-glossary", analysis}
         for name in definitions
@@ -4458,7 +4673,14 @@ def _check_runtime_inputs(
             )
             frontend_reads = owners.get("runtime_reads", {})
             runtime = owners.get("reuse_runtime")
-            if (
+            if isinstance(runtime, dict):
+                suites = {
+                    name
+                    for name in definitions
+                    if name.startswith("root-workspace-")
+                    and runtime.get(name) == "workspace-suite-v1"
+                }
+            if suites or (
                 analysis in definitions
                 and isinstance(runtime, dict)
                 and runtime.get(analysis) == "local-static-v1"
@@ -4530,8 +4752,17 @@ def _check_runtime_inputs(
         and "openapi-contract-regressions" in read_inputs
     ):
         openapi_input = _core_openapi_input_fingerprint(repository_root, routing)
+    browser_suites = {
+        name for name in suites if name.startswith("root-workspace-screen-")
+    }
+    browser_input = (
+        _frontend_runtime_digest(repository_root, browser_suites, "screen-inputs")
+        if browser_suites
+        else None
+    )
     business_input = _frontend_business_inputs(repository_root, business)
     observed = {}
+    diagnostics = {}
     for name, definition in definitions.items():
         env = dict(ambient_environment)
         reusable = (
@@ -4543,9 +4774,35 @@ def _check_runtime_inputs(
                 and name in {"root-local-quality-policy", "root-generated-url-glossary"}
             )
         )
-        if name == analysis:
+        if name == "source-contract-regressions" and reusable:
+            tests = catalog.get("checks", {}).get(name, {}).get("argv", [])
+            parents = {
+                parent
+                for test in tests
+                if test.endswith(".py")
+                for parent in (repository_root / test).parents
+                if parent.is_relative_to(repository_root)
+            }
+            reusable = (
+                "--noconftest" in tests
+                and _core_openapi_pytest_inputs_known(repository_root, extra=parents)
+                and not any(repository_root.glob(".env*"))
+            )
+        if name in suites or name == analysis:
             reusable = analysis_input is not None and "unknown" not in tools.values()
             env["workspace_analysis"] = analysis_input
+            if name in browser_suites:
+                env["playwright"] = browser_input
+                reusable = reusable and browser_input is not None
+            if name in suites and name != "root-workspace-openapi":
+                from datetime import datetime, timedelta, timezone
+
+                now = datetime.now(timezone.utc)
+                env["suite_days"] = [
+                    now.date().isoformat(),
+                    now.astimezone(timezone(timedelta(hours=9))).date().isoformat(),
+                    now.astimezone().date().isoformat(),
+                ]
         if name == "openapi-contract-regressions":
             # This Core/Study tree carrier is not read by this OpenAPI consumer.
             # Other controls retain the existing ambient environment binding.
@@ -4582,6 +4839,22 @@ def _check_runtime_inputs(
             env["document_repository_inputs"] = hashlib.sha256(
                 _quality_plan_json(plan["document_repository_inputs"])
             ).hexdigest()
+        if not reusable:
+            if "unknown" in tools.values():
+                reason = "unknown-toolchain"
+            elif name in browser_suites and browser_input is None:
+                reason = "browser-input-unresolved"
+            elif name in suites or name == analysis:
+                reason = "workspace-input-unresolved"
+            elif name in business:
+                reason = "synthetic-input-unresolved"
+            elif name in declarations and name not in read_inputs:
+                reason = "declared-reads-unresolved"
+            elif name in runtime_declarations:
+                reason = "runtime-configuration-unresolved"
+            else:
+                reason = "requires-execution"
+            diagnostics[name] = reason
         observed[name] = dict(
             definition,
             toolchain=tools,
@@ -4599,6 +4872,15 @@ def _check_runtime_inputs(
         "command_sha256": plan["command_sha256"],
         "dependency_sha256": plan["dependency_sha256"],
     }
+    if diagnostics and plan.get("plan_sha256"):
+        _timing_emit(
+            {
+                "event": "execution-timing.v1",
+                "state": "selection",
+                "plan_sha256": plan["plan_sha256"],
+                "reasons": diagnostics,
+            }
+        )
     if observed:
         value["check_inputs"] = observed
     return value
@@ -4617,6 +4899,29 @@ def check_execution_start(
         repository_root, plan, current_inputs, _prior_state=_prior_state
     )
     timing_reuse(selection, context=plan)
+    if plan.get("plan_sha256"):
+        reused = {entry["name"] for entry in selection.get("reuse_assignments", [])}
+        reasons = {}
+        for name, value in current_inputs.get("check_inputs", {}).items():
+            if name in reused:
+                reason = "matched-prior-result"
+            elif "unknown" in value.get("toolchain", {}).values():
+                reason = "unknown-toolchain"
+            elif not value.get("reusable"):
+                continue  # The input observer emitted the specific cause.
+            elif not os.environ.get("ANSHIN_BUILD_CHECK_PRIOR_RESULT_PATH"):
+                reason = "no-prior-result"
+            else:
+                reason = "no-matching-passed-inputs"
+            reasons[name] = reason
+        _timing_emit(
+            {
+                "event": "execution-timing.v1",
+                "state": "selection",
+                "plan_sha256": plan["plan_sha256"],
+                "reasons": reasons,
+            }
+        )
     return {"runtime_inputs": current_inputs, "execution": selection}
 
 
@@ -5301,7 +5606,7 @@ def commit_route(root: Path) -> str:
     ).split(b"\0")
     if records.pop() or len(records) % 2 or not records:
         raise ContractError("unrecognized staged changes")
-    for meta, raw in zip(records[::2], records[1::2]):
+    for meta, raw in zip(records[::2], records[1::2], strict=True):
         file = os.fsdecode(raw)
         if (
             not re.fullmatch(
@@ -5584,6 +5889,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--timing-start", nargs="+")
     mode.add_argument("--timing-end", nargs=2)
+    parser.add_argument("--timing-result", type=Path)
     mode.add_argument("--summarize-timing", nargs="+", type=Path)
     mode.add_argument("--commit-route", action="store_true")
     mode.add_argument("--automatic-check", nargs=argparse.REMAINDER)
@@ -5615,7 +5921,16 @@ def main() -> int:
     if args.summarize_timing is not None:
         print(
             json.dumps(
-                summarize_timing_logs(args.summarize_timing), sort_keys=True, indent=2
+                summarize_timing_logs(
+                    args.summarize_timing,
+                    result=(
+                        json.loads(args.timing_result.read_bytes())
+                        if args.timing_result
+                        else None
+                    ),
+                ),
+                sort_keys=True,
+                indent=2,
             )
         )
         return 0
@@ -5688,17 +6003,20 @@ def main() -> int:
                     )
                 )
             elif args.build_check_plan:
-                sys.stdout.buffer.write(
-                    json.dumps(
-                        distribution_quality_plan(
-                            repository_root, args.plan_paths or None
-                        ),
-                        ensure_ascii=False,
-                        indent=2,
-                        sort_keys=True,
-                    ).encode("utf-8")
-                    + b"\n"
-                )
+                paths = args.plan_paths
+                explain = paths[:1] == ["--explain"] and "--" in paths[1:]
+                change = None
+                if explain:
+                    index = paths.index("--")
+                    if index == 2 and paths[1].startswith("--change="):
+                        change = paths[1].split("=", 1)[1]
+                    elif index != 1:
+                        raise ContractError("unexpected explanation options")
+                    paths = paths[index + 1 :]
+                plan = distribution_quality_plan(repository_root, paths or None)
+                if explain:
+                    plan = explain_quality_plan(repository_root, plan, change)
+                print(json.dumps(plan, ensure_ascii=False, indent=2, sort_keys=True))
             elif args.build_check_execution_selection is not None:
                 validate_distribution_quality_plan(
                     repository_root,
